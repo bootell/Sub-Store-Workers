@@ -33,8 +33,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
-        with:
-          version: latest
 
       - name: Fetch Sub-Store source
         env:
@@ -52,33 +50,15 @@ jobs:
           cp wrangler.toml.example wrangler.toml
           sed -i 's/__JWT_SECRET__/test-jwt-secret-for-ci-testing-32chars/g' wrangler.toml
 
-      - name: Start dev server
-        run: |
-          pnpm run dev:workers > workers-dev.log 2>&1 &
-          echo "DEV_PID=$!" >> "$GITHUB_ENV"
+      - name: Test Sub-Store transforms
+        run: pnpm run test:transform
 
-      - name: Wait for server
-        uses: iFaxity/wait-on-action@v1.2.1
-        with:
-          resource: http-get://127.0.0.1:3000/api/dashboard/settings/public
-          timeout: 120000
-          interval: 1000
-          httpTimeout: 10000
-          log: true
+      - name: Build Worker
+        run: pnpm run build:workers
 
-      - name: Print Workers dev log on failure
-        if: failure()
-        run: |
-          cat workers-dev.log || true
-
-      - name: Run API tests
-        run: node scripts/test-dashboard.js http://localhost:3000
-
-      - name: Stop dev server
-        if: always()
-        run: |
-          kill "$DEV_PID" 2>/dev/null || true
-          pkill -f "vite" 2>/dev/null || true
+      - name: Test the built Worker locally
+        timeout-minutes: 4
+        run: pnpm run test:workers
 
   test-deno:
     runs-on: ubuntu-latest

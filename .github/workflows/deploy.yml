@@ -104,8 +104,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
-        with:
-          version: latest
 
       - name: Download Sub-Store Source Code
         env:
@@ -148,9 +146,18 @@ jobs:
           sed -i "s/'__COMMIT_HASH__'/'${SHORT_SHA}'/g" dashboard/components/Footer.jsx
           sed -i "s|'__COMMIT_REPO__'|'${COMMIT_REPO}'|g" dashboard/components/Footer.jsx
 
-      - name: Build with Vite
+      - name: Test Sub-Store transforms
+        working-directory: build
+        run: pnpm run test:transform
+
+      - name: Build Worker
         working-directory: build
         run: pnpm run build:workers
+
+      - name: Test the built Worker locally
+        working-directory: build
+        timeout-minutes: 4
+        run: pnpm run test:workers
 
       - name: Deploy to Cloudflare Workers
         working-directory: build
@@ -173,8 +180,9 @@ jobs:
           VERSION=${{ needs.check-updates.outputs.frontend_version }}
           echo "Downloading Sub-Store Frontend $VERSION..."
           # 直接下载 release 中的 dist.zip（已构建好）
-          curl -L "https://github.com/${{ env.FRONTEND_REPO }}/releases/download/${VERSION}/dist.zip" -o dist.zip
+          curl -fL --retry 3 "https://github.com/${{ env.FRONTEND_REPO }}/releases/download/${VERSION}/dist.zip" -o dist.zip
           unzip dist.zip -d frontend-dist
+          test -s frontend-dist/dist/index.html
 
       - name: Setup Node.js
         uses: actions/setup-node@v6

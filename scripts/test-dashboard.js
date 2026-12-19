@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Dashboard & SubStore API 冒冒冒冒烟测试
+ * Dashboard & SubStore API 冒烟测试
  *
  * 用法:
  *   node scripts/test-dashboard.js [baseUrl]
@@ -11,6 +11,8 @@
  *   TEST_ADMIN_PASS  管理员密码 (默认 admin)
  *   TEST_NEW_PASS    新密码 (默认 TestPass123!)
  */
+
+import assert from 'node:assert/strict';
 
 const BASE = process.argv[2] || 'http://localhost:3000';
 const ADMIN_USER = process.env.TEST_ADMIN_USER || 'admin';
@@ -160,10 +162,52 @@ async function main() {
     // 6. SubStore API
     const userPath = me?.path || '';
     if (userPath) {
-        log('TEST', `SubStore 用户路径: ${userPath}`);
         const { status: s6, body: env } = await req(`/${userPath}/api/utils/env`);
-        log('SUBSTORE_ENV', `HTTP ${s6}`, JSON.stringify(env).slice(0, 200));
-        if (s6 >= 500) fail('SUBSTORE_ENV', `HTTP ${s6}`);
+        if (s6 !== 200 || env?.status !== 'success' || !env.data?.version) {
+            return fail('SUBSTORE_ENV', `HTTP ${s6}，未获取到官方后端版本`);
+        }
+        log('SUBSTORE_ENV', `${env.data.backend} v${env.data.version}`);
+
+        const expectedVersion = process.env.EXPECTED_BACKEND_VERSION;
+        if (expectedVersion && env.data.version !== expectedVersion) {
+            return fail('SUBSTORE_ENV', `期望后端 ${expectedVersion}，实际为 ${env.data.version}`);
+        }
+
+        // 仅转换本地文本，不发起外部订阅请求。覆盖手写解析器和 Peggy 包装逻辑。
+        const nodes = [
+            'trojan://example@trojan.example.com:443#TestTrojan',
+            'shadowsocks=qx.example.com:8388,method=aes-128-gcm,password=example,tag=TestQX',
+            // “中x” 只有两个字符，但刚好是 4 个 UTF-8 字节，依赖 QX 包装器传入 byteLength。
+            'hysteria2=hy2.example.com:8443,password=example,salamander-password=中x,tag=TestQXHy2',
+            'TestLoon=shadowsocks,loon.example.com,8388,aes-128-gcm,"example",udp=true',
+            'TestSurge = ss, surge.example.com, 8388, encrypt-method=aes-128-gcm, password=example',
+        ];
+        const { status, body } = await req(`/${userPath}/api/proxy/parse`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ data: nodes.join('\n'), client: 'Mihomo', type: 'internal' }),
+        });
+        const proxies = body?.data?.par_res;
+        if (status !== 200 || !Array.isArray(proxies)) {
+            return fail('MIHOMO', `HTTP ${status}，未返回节点列表`);
+        }
+        const expected = [
+            { name: 'TestTrojan', type: 'trojan', server: 'trojan.example.com', port: 443 },
+            { name: 'TestQX', type: 'ss', server: 'qx.example.com', port: 8388 },
+            {
+                name: 'TestQXHy2', type: 'hysteria2', server: 'hy2.example.com', port: 8443,
+                obfs: 'salamander', 'obfs-password': '中x',
+            },
+            { name: 'TestLoon', type: 'ss', server: 'loon.example.com', port: 8388 },
+            { name: 'TestSurge', type: 'ss', server: 'surge.example.com', port: 8388 },
+        ];
+        for (const node of expected) {
+            const actual = proxies.find(proxy => proxy.name === node.name);
+            assert.ok(actual, `Mihomo 输出缺少节点 ${node.name}`);
+            assert.partialDeepStrictEqual(actual, node);
+        }
+        assert.equal(proxies.length, expected.length, 'Mihomo 输出包含额外节点');
+        log('MIHOMO', `已验证 ${proxies.length} 个节点及 Hysteria 2 混淆参数`);
     } else {
         fail('SUBSTORE', '无法获取用户 substore 路径');
     }

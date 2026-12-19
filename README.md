@@ -200,7 +200,8 @@ Deno Deploy 目前无前端部分
 
 ### 前置要求
 
-- pnpm
+- Node.js 24 和根目录 `package.json` 的 `packageManager` 指定的 pnpm 版本。测试与部署工作流从同一字段读取版本。
+- 从仓库根目录执行 `pnpm run install:backend` 时，安装脚本沿用项目的 pnpm，避免自动切换到上游后端声明的版本。
 
 ### 快速开始
 
@@ -213,17 +214,26 @@ pnpm install
 # 下载 Sub-Store 源码并安装后端依赖
 pnpm run fetch:substore
 
+# 首次本地运行时复制示例，并将 JWT_SECRET 改为本地专用随机值
+cp -n wrangler.toml.example wrangler.toml
+
 # 启动 Workers 开发服务器
 pnpm run dev:workers
 
-# 编译 Workers
+# 验证上游源码转换，编译并在隔离的本地 Worker 上测试产物
+pnpm run test:transform
 pnpm run build:workers
+pnpm run test:workers
 
 # 预览(使用与 Workers 相同的环境)
 pnpm run preview:workers
 ```
 
 访问 http://localhost:3000 测试
+
+`pnpm run fetch:substore` 默认获取官方最新正式版。要复现某一版本的构建，可运行 `SUBSTORE_VERSION=2.44.53 pnpm run fetch:substore`。安装使用上游锁文件，脚本仅为已核对的 shoutrrr-ts 0.2.0 发布包补齐缺失的校验值。
+
+部署工作流在上传 Worker 前运行源码转换测试，随后用 Wrangler 在本地加载构建产物，验证后端版本和五个样例节点到 Mihomo 的转换，包括 QX Hysteria 2 的混淆参数。测试使用临时数据，不访问真实订阅。Wrangler 启动超时为 120 秒，API 测试超时为 90 秒，CI 对整个测试步骤另设 4 分钟上限。
 
 ### 可用命令
 

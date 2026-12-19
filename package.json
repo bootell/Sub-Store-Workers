@@ -3,16 +3,19 @@
     "version": "1.0.0",
     "description": "Sub-Store Cloudflare Workers Adapter",
     "type": "module",
+    "packageManager": "pnpm@11.25.0",
     "scripts": {
         "prepare:quickjs-wasm": "bash scripts/copy-quickjs-wasm.sh",
         "dev:workers": "pnpm run prepare:quickjs-wasm && vite dev --config vite.workers.config.js --host 0.0.0.0 --port 3000",
         "build:workers": "pnpm run prepare:quickjs-wasm && vite build --config vite.workers.config.js",
         "preview:workers": "pnpm run prepare:quickjs-wasm && vite preview --config vite.workers.config.js --host 0.0.0.0 --port 3000",
         "fetch:substore": "bash scripts/fetch-substore.sh && pnpm run install:backend",
-        "install:backend": "cd sub-store/backend && pnpm install --no-frozen-lockfile --ignore-scripts",
+        "install:backend": "node scripts/prepare-backend-lock.mjs && pnpm --dir sub-store/backend --pm-on-fail=ignore install --frozen-lockfile --ignore-scripts",
         "deploy:workers:local": "pnpm run prepare:quickjs-wasm && npx wrangler deploy",
         "deploy:workers:action": "bash -o pipefail -c 'pnpm run prepare:quickjs-wasm && npx wrangler deploy 2>&1 | sed -e \"/workers.dev/d\" -e \"/https:\\\\/\\\\//d\"'",
-        "tail": "npx wrangler tail --format=pretty"
+        "tail": "npx wrangler tail --format=pretty",
+        "test:transform": "node --test scripts/test-substore-transform.mjs",
+        "test:workers": "node scripts/test-workers-build.mjs"
     },
     "devDependencies": {
         "@cloudflare/vite-plugin": "^1.18.0",
@@ -37,12 +40,5 @@
         "react": "^19.2.3",
         "react-dom": "^19.2.3",
         "react-router-dom": "^7.11.0"
-    },
-    "pnpm": {
-        "onlyBuiltDependencies": [
-            "esbuild",
-            "sharp",
-            "workerd"
-        ]
     }
 }

@@ -1,10 +1,98 @@
 import path from 'node:path';
+import { isBuiltin } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import peggy from 'peggy';
+import { parseAst } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const SUB_STORE_PATH = path.join(__dirname, 'sub-store/backend');
+
+// 仅修改对应语法节点，保留上游的导出、包装函数和解析选项。
+function replaceRanges(source, changes) {
+    for (const [node, value] of changes.sort(([a], [b]) => b.start - a.start)) {
+        source = source.slice(0, node.start) + value + source.slice(node.end);
+    }
+    return source;
+}
+
+function topLevelBindings(program) {
+    return new Map(program.body
+        .filter(node => node.type === 'VariableDeclaration')
+        .flatMap(node => node.declarations.map(({ id, init }) => [id.name, init])));
+}
+
+function patchEnvironment(source, context) {
+    const bindings = topLevelBindings(parseAst(source));
+    const isNode = bindings.get('isNode');
+    const isSurge = bindings.get('isSurge');
+    if (!isNode || !isSurge) {
+        context.error('[sub-store-transform] open-api.js 缺少顶层 isNode 或 isSurge 环境声明');
+    }
+    return replaceRanges(source, [[isNode, 'false'], [isSurge, 'true']]);
+}
+
+function* walk(node) {
+    if (!node?.type) return;
+    yield node;
+    for (const child of Object.values(node)) {
+        if (Array.isArray(child)) {
+            for (const item of child) yield* walk(item);
+        } else if (child?.type) {
+            yield* walk(child);
+        }
+    }
+}
+
+// 上游对非 Node 平台返回 undefined。只折叠已识别的内置模块加载器。
+function patchRuntime(source, id, context) {
+    const changes = [];
+    const nodes = Array.from(walk(parseAst(source)));
+    const loads = nodes.filter(node => node.type === 'CallExpression' && node.callee.name === 'require');
+    for (const node of nodes) {
+        if (node.type !== 'CallExpression' || node.callee.name !== 'tryNodeBuiltin') continue;
+        const [loader] = node.arguments;
+        const call = loader?.body;
+        if (node.arguments.length === 1 && loader?.type === 'ArrowFunctionExpression' &&
+            loads.includes(call) && call.arguments.length === 1 && isBuiltin(call.arguments[0].value ?? '')) {
+            changes.push([node, 'undefined']);
+        }
+    }
+    if (changes.length !== loads.length) {
+        context.error(`[sub-store-transform] ${id} 存在未适配的运行时 require 调用`);
+    }
+    return replaceRanges(source, changes);
+}
+
+function precompilePeggyParser(source, id, context) {
+    const program = parseAst(source);
+    const dependency = program.body.find(node => node.type === 'ImportDeclaration' && node.source.value === 'peggy');
+    // trojan-uri.js 等手写解析器也位于 peggy 目录。
+    if (!dependency) return source;
+
+    const binding = dependency.specifiers[0];
+    const grammar = topLevelBindings(program).get('grammars');
+    if (binding?.type !== 'ImportDefaultSpecifier' || dependency.specifiers.length !== 1 ||
+        grammar?.type !== 'TaggedTemplateExpression' || grammar.tag.object?.name !== 'String' ||
+        grammar.tag.property?.name !== 'raw' || grammar.quasi.expressions.length) {
+        context.error(`[sub-store-transform] ${id} 不支持的 Peggy 导入或动态语法定义`);
+    }
+
+    const nodes = Array.from(walk(program));
+    const uses = nodes.filter(node =>
+        node.type === 'Identifier' && node.name === binding.local.name && node !== binding.local);
+    const calls = nodes.filter(node =>
+        node.type === 'CallExpression' && node.callee.type === 'MemberExpression' && node.callee.object === uses[0] &&
+        node.callee.property?.name === 'generate' && !node.callee.computed);
+    const [call] = calls;
+    if (uses.length !== 1 || calls.length !== 1 || call.arguments.length !== 1 ||
+        call.arguments[0].name !== 'grammars') {
+        context.error(`[sub-store-transform] ${id} 需要唯一的 peggy.generate(grammars) 调用，请检查上游解析选项`);
+    }
+
+    const parser = peggy.generate(grammar.quasi.quasis[0].value.raw, { output: 'source', format: 'bare' });
+    return replaceRanges(source, [[dependency, ''], [call, parser]]);
+}
 
 export function subStoreTransformPlugin() {
     let expressPatchApplied = 0;
@@ -70,30 +158,6 @@ export function subStoreTransformPlugin() {
         }
     }
 
-    function precompilePeggyParser(contents, id, pluginContext) {
-        const match = /const\s+grammars\s*=\s*String\.raw`([\s\S]*?)`;/.exec(contents);
-        if (!match) {
-            pluginContext.error(`[sub-store-transform] ${id} Peggy parser 预编译失败：未找到 grammars`);
-        }
-
-        const parserSource = peggy.generate(match[1], {
-            output: 'source',
-            format: 'bare',
-        });
-
-        const output = `// __SUB_STORE_WORKERS_PATCH__PEGGY_PRECOMPILED_PARSER__
-const parser = ${parserSource};
-
-export default function getParser() {
-    return parser;
-}
-`;
-        if (output.includes('peggy.generate')) {
-            pluginContext.error(`[sub-store-transform] ${id} Peggy parser 预编译失败：仍包含 peggy.generate`);
-        }
-        return output;
-    }
-
     return {
         name: 'sub-store-transform',
         enforce: 'pre',
@@ -122,8 +186,9 @@ export default function getParser() {
             contents = replaceEvalRequire(contents, '@maxmind/geoip2-node', '({ Reader: { openBuffer: () => ({ country: () => null, asn: () => null }) } })');
             contents = replaceEvalRequire(contents, 'stream/promises', 'globalThis.__stream_promises_shim__');
 
-            contents = contents.replace(/const\s+isNode\s*=\s*eval\s*\(\s*`typeof\s+process\s*!==\s*"undefined"`\s*\)/g, 'const isNode = false');
-            contents = contents.replace(/const\s+isSurge\s*=\s*typeof\s+\$httpClient\s*!==\s*['"]undefined['"]\s*&&\s*!isLoon\s*;/g, 'const isSurge = true;');
+            if (id.includes('sub-store/backend/src/runtime/')) {
+                contents = patchRuntime(contents, id, this);
+            }
 
             assertNoDangerousRequireResidue(contents, id, this);
 
@@ -233,15 +298,7 @@ function __emitDone__(requestId, response) {
             if (id.includes('vendor/open-api.js')) {
                 openApiFileSeen = true;
                 const beforeOpenApi = contents;
-
-                const needsIsNodePatch = beforeOpenApi.includes('const isNode = eval(`typeof process');
-                if (needsIsNodePatch && !contents.includes('const isNode = false')) {
-                    this.error('[sub-store-transform] open-api.js 环境检测补丁未生效：isNode 仍可能触发 eval()');
-                }
-                const needsIsSurgePatch = beforeOpenApi.includes('const isSurge = typeof $httpClient');
-                if (needsIsSurgePatch && !contents.includes('const isSurge = true;')) {
-                    this.error('[sub-store-transform] open-api.js 环境检测补丁未生效：isSurge 未被固定为 true');
-                }
+                contents = patchEnvironment(contents, this);
 
                 if (contents.includes('export class OpenAPI')) {
                     contents = contents.replace(
@@ -452,7 +509,7 @@ const tasks = {
 
             if (id.includes('sub-store/backend/src/utils/rs.js')) {
                 rsFileSeen = true;
-                contents = `import { createHash } from 'node:crypto';
+                contents = String.raw`import { createHash } from 'node:crypto';
 
 function pemToDerBuffer(caStr) {
     const pem = String(caStr || '');
@@ -488,8 +545,8 @@ export default {
             return null;
         },
 
-        buildEnd() {
-            if (!subStoreFileSeen) return;
+        buildEnd(error) {
+            if (error || !subStoreFileSeen) return;
             for (const [name, seen] of requiredTargetFiles) {
                 if (!seen()) this.error(`[sub-store-transform] 必需补丁目标未进入构建图：${name}`);
             }
